@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * slack-bot-up: stand a Slack bot up from a manifest, and manage its manifest
+ * sbk: stand a Slack bot up from a manifest, and manage its manifest
  * afterwards. Nothing is ever written to disk: credentials are printed once
  * and the operator stores them in their own secret manager.
  *
- *   slack-bot-up check <manifest.json|->   offline manifest lint (no token needed)
- *   slack-bot-up up <manifest.json>        apps.manifest.create (credentials printed ONCE)
- *   slack-bot-up update <app_id> <manifest.json>  apps.manifest.update
- *   slack-bot-up export <app_id>           apps.manifest.export (to stdout)
- *   slack-bot-up rotate-token              tooling.tokens.rotate with the refresh token
+ *   sbk check <manifest.json|->   offline manifest lint (no token needed)
+ *   sbk create <manifest.json>        apps.manifest.create (credentials printed ONCE)
+ *   sbk update <app_id> <manifest.json>  apps.manifest.update
+ *   sbk export <app_id>           apps.manifest.export (to stdout)
+ *   sbk rotate-token              tooling.tokens.rotate with the refresh token
  *
  * env:
  *   SLACK_CONFIG_TOKEN          app configuration token (12 h life; never stored, never echoed)
@@ -21,23 +21,23 @@ import { pathToFileURL } from "node:url";
 const BASE = process.env.SLACK_API_BASE || "https://slack.com/api";
 
 const NO_TOKEN_MSG =
-  "slack-bot-up: SLACK_CONFIG_TOKEN is not set. " +
+  "sbk: SLACK_CONFIG_TOKEN is not set. " +
   "Create one at https://api.slack.com/apps (Your App Configuration Tokens). " +
-  "It lives 12 hours; refresh with slack-bot-up rotate-token.";
+  "It lives 12 hours; refresh with sbk rotate-token.";
 
 const USAGE = `usage:
-  slack-bot-up check <manifest.json|->
-  slack-bot-up up <manifest.json>
-  slack-bot-up update <app_id> <manifest.json>
-  slack-bot-up export <app_id>
-  slack-bot-up rotate-token`;
+  sbk check <manifest.json|->
+  sbk create <manifest.json>
+  sbk update <app_id> <manifest.json>
+  sbk export <app_id>
+  sbk rotate-token`;
 
 function readManifest(file) {
   const raw = file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
   try {
     return JSON.parse(raw);
   } catch (err) {
-    console.error(`slack-bot-up: could not parse manifest JSON: ${err.message}`);
+    console.error(`sbk: could not parse manifest JSON: ${err.message}`);
     process.exit(1);
   }
 }
@@ -96,7 +96,7 @@ async function call(method, body) {
       console.error(`${e.pointer ?? "?"}: ${e.message ?? e}`);
     }
   } else {
-    console.error(`slack-bot-up: ${method} failed: ${data.error}`);
+    console.error(`sbk: ${method} failed: ${data.error}`);
   }
   process.exit(1);
 }
@@ -116,7 +116,7 @@ async function main() {
     process.exit(1);
   }
 
-  if (cmd === "up") {
+  if (cmd === "create") {
     const file = args[0];
     if (!file) { console.error(USAGE); process.exit(2); }
     const manifest = readManifest(file);
@@ -153,7 +153,7 @@ async function main() {
   if (cmd === "rotate-token") {
     const refresh = process.env.SLACK_CONFIG_REFRESH_TOKEN;
     if (!refresh) {
-      console.error("slack-bot-up: SLACK_CONFIG_REFRESH_TOKEN is not set. It was issued with your app configuration token; keep it in your secret manager.");
+      console.error("sbk: SLACK_CONFIG_REFRESH_TOKEN is not set. It was issued with your app configuration token; keep it in your secret manager.");
       process.exit(1);
     }
     const data = await call("tooling.tokens.rotate", { refresh_token: refresh });

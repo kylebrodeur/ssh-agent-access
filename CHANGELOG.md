@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.1 (2026-12-18)
+
+Vendor refresh only: the pins follow the kit's CLI rename to `sbk` and
+the doorbell lane's v0.1.1. No relay behavior changes.
+
+- Vendored `vendor/slack-agent-access` and `vendor/slack-bot-kit` at
+  their new tags (see `VENDORED.txt`).
+
 ## v0.1.0 (2026-12-17)
 
 First release.

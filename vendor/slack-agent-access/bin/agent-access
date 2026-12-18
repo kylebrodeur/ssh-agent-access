@@ -152,10 +152,10 @@ cmd_check() {
   done
 
   local findings
-  if findings="$("$ROOT/bin/agent-access" manifest "$file" | node "$KIT/bin/slack-bot-up" check -)" && [ "$findings" = "ok manifest structure" ]; then
-    ok_line "manifest renders and passes slack-bot-up check"
+  if findings="$("$ROOT/bin/agent-access" manifest "$file" | node "$KIT/bin/sbk" check -)" && [ "$findings" = "ok manifest structure" ]; then
+    ok_line "manifest renders and passes sbk check"
   else
-    fail_line manifest "${findings:-slack-bot-up check failed}" "fix the value it rendered from, or manifests/approval-bot.template.json"
+    fail_line manifest "${findings:-sbk check failed}" "fix the value it rendered from, or manifests/approval-bot.template.json"
   fi
 
   if [ "$FAILS" -eq 0 ]; then

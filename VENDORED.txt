@@ -3,10 +3,10 @@
 
 slack-bot-kit
   repo:   https://github.com/kylebrodeur/slack-bot-kit
-  tag:    v0.1.0
-  commit: bba700cc1056db4d8d44f39700a94596150693be
+  tag:    v0.2.0
+  commit: 9cea1b6d55f5c9fa2cb598a421c765f23e89459d
 
 slack-agent-access
   repo:   https://github.com/kylebrodeur/slack-agent-access
-  tag:    v0.1.0
-  commit: f2a23b6307fdbc7aee73a42eb627a6791688f046
+  tag:    v0.1.1
+  commit: edbced4687c81a67e5def3f43ec5d2911234aa88
