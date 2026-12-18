@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# agent-access: the doorbell engine. One site config in, and the engine
+# checks it, renders the Slack app manifest for it, or smokes the approval
+# core against the kit's fake server (offline).
+#
+#   agent-access check <bot.env>       validate the site config and its rendered manifest (read-only)
+#   agent-access manifest <bot.env>    render manifests/approval-bot.template.json to stdout
+#   agent-access smoke [<bot.env>]     offline smoke against the fake server (default); --live posts one card
+#
+# env:
+#   SLACK_API_BASE   (smoke points the kit at the fake server unless --live)
+#   SLACK_BOT_TOKEN  (--live only; read via the site's TOKEN_CMD, never printed)
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TEMPLATE="$ROOT/manifests/approval-bot.template.json"
+KIT="$ROOT/vendor/slack-bot-kit"
+
+usage() {
+  cat <<'EOF'
+usage:
+  agent-access check <bot.env>       validate the site config and its rendered manifest (read-only)
+  agent-access manifest <bot.env>    render manifests/approval-bot.template.json to stdout
+  agent-access smoke [<bot.env>]     offline smoke against the fake server (default); --live posts one card
+
+env:
+  SLACK_API_BASE   (smoke points the kit at the fake server unless --live)
+  SLACK_BOT_TOKEN  (--live only; read via the site's TOKEN_CMD, never printed)
+EOF
+  exit 2
+}
+
+# The site config is a KEY="value" env file (the family's scope format).
+load_env() {
+  set -a
+  # shellcheck disable=SC1090
+  . "$1"
+  set +a
+}
+
+sed_escape() {
+  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+render_manifest() {
+  local name url
+  name="$(sed_escape "${APP_NAME:-}")"
+  url="$(sed_escape "${INTERACTIVITY_URL:-}")"
+  sed -e "s|{{APP_NAME}}|$name|g" -e "s|{{INTERACTIVITY_URL}}|$url|g" "$TEMPLATE"
+}
+
+# ---- check ----
+
+FAILS=0
+ok_line()   { printf 'ok %s\n' "$1"; }
+fail_line() { printf 'fail %s: %s. Fix: %s\n' "$1" "$2" "$3"; FAILS=$((FAILS + 1)); }
+
+cmd_check() {
+  local file="${1:-}"
+  [ -n "$file" ] || usage
+
+  if [ ! -f "$file" ]; then
+    fail_line config "\"$file\" not found" "copy bots/_template.env to overlays/agent-access/bot.env and fill it in"
+    printf 'summary: %d checks failed\n' "$FAILS"
+    exit 1
+  fi
+  ok_line "config file found"
+  load_env "$file"
+
+  if [ -z "${APP_NAME:-}" ]; then
+    fail_line APP_NAME "not set" "name the Slack app and its bot user in bot.env"
+  else
+    ok_line "APP_NAME is set"
+  fi
+
+  local url="${INTERACTIVITY_URL:-}" host
+  host="${url#https://}"; host="${host%%/*}"
+  case "$url" in
+    https://*) ;;
+    *)
+      fail_line INTERACTIVITY_URL "not an https URL" "set it to the public interactivity endpoint (https://...)"
+      url=""
+      ;;
+  esac
+  if [ -n "$url" ]; then
+    case "$host" in
+      *example.com|*example.net|*example.org)
+        fail_line INTERACTIVITY_URL "placeholder host ($host)" "set it to your public interactivity endpoint"
+        ;;
+      *)
+        ok_line "INTERACTIVITY_URL is https"
+        ;;
+    esac
+  fi
+
+  local chan="${APPROVAL_CHANNEL:-}"
+  if [ -z "$chan" ]; then
+    fail_line APPROVAL_CHANNEL "not set" "use the approver DM channel id (see docs/approvals.md)"
+  elif [[ ! "$chan" =~ ^[CDG][A-Z0-9]+$ ]]; then
+    fail_line APPROVAL_CHANNEL "\"$chan\" is not a channel id" "use the approver DM channel id (see docs/approvals.md)"
+  elif [[ "$chan" =~ ^[CDG]0+$ ]]; then
+    fail_line APPROVAL_CHANNEL "placeholder id ($chan)" "use the approver DM channel id (see docs/approvals.md)"
+  else
+    ok_line "APPROVAL_CHANNEL is a channel id"
+  fi
+
+  local approvers="${APPROVERS:-}" one bad="" placeholder=""
+  if [ -z "$approvers" ]; then
+    fail_line APPROVERS "not set" "list the approver user ids (U...) separated by commas"
+  else
+    for one in ${approvers//,/ }; do
+      if [[ ! "$one" =~ ^U[A-Z0-9]+$ ]]; then bad="$one"; fi
+      if [[ "$one" =~ ^U0+$ ]]; then placeholder="$one"; fi
+    done
+    if [ -n "$bad" ]; then
+      fail_line APPROVERS "\"$bad\" is not a user id" "list the approver user ids (U...) separated by commas"
+    elif [ -n "$placeholder" ]; then
+      fail_line APPROVERS "placeholder id ($placeholder)" "use the real approver user ids"
+    else
+      ok_line "APPROVERS are user ids"
+    fi
+  fi
+
+  if [[ "${GRANT_MINUTES:-}" =~ ^[0-9]+$ ]]; then
+    ok_line "GRANT_MINUTES is numeric"
+  else
+    fail_line GRANT_MINUTES "\"${GRANT_MINUTES:-}\" is not numeric" "set the approval window in minutes (30 is typical)"
+  fi
+
+  case "${TOKEN_CMD:-}" in
+    "")
+      fail_line TOKEN_CMD "not set" "point TOKEN_CMD at your secret manager (it prints the bot token to stdout)"
+      ;;
+    *"op://my-vault/"*)
+      fail_line TOKEN_CMD "placeholder vault path (op://my-vault/)" "point it at your own secret manager entry"
+      ;;
+    *)
+      ok_line "TOKEN_CMD is set"
+      ;;
+  esac
+
+  local hook
+  for hook in PRE_REQUEST POST_DECIDE; do
+    local path="${!hook:-}"
+    if [ -z "$path" ]; then
+      ok_line "$hook hook is not set"
+    elif [ -f "$path" ]; then
+      ok_line "$hook hook exists"
+    else
+      fail_line "$hook" "\"$path\" does not exist" "create the hook file or unset $hook"
+    fi
+  done
+
+  local findings
+  if findings="$("$ROOT/bin/agent-access" manifest "$file" | node "$KIT/bin/slack-bot-up" check -)" && [ "$findings" = "ok manifest structure" ]; then
+    ok_line "manifest renders and passes slack-bot-up check"
+  else
+    fail_line manifest "${findings:-slack-bot-up check failed}" "fix the value it rendered from, or manifests/approval-bot.template.json"
+  fi
+
+  if [ "$FAILS" -eq 0 ]; then
+    printf 'summary: all checks passed\n'
+    return 0
+  fi
+  printf 'summary: %d checks failed\n' "$FAILS"
+  return 1
+}
+
+# ---- manifest ----
+
+cmd_manifest() {
+  local file="${1:-}"
+  [ -n "$file" ] || usage
+  [ -f "$file" ] || { printf 'agent-access: %s not found. Fix: copy bots/_template.env and fill it in.\n' "$file" >&2; exit 1; }
+  load_env "$file"
+  render_manifest
+}
+
+# ---- smoke ----
+
+cmd_smoke() {
+  local file="" live=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --live) live=1 ;;
+      *) file="$arg" ;;
+    esac
+  done
+
+  if [ "$live" = 1 ]; then
+    [ -n "$file" ] || { printf 'agent-access: smoke --live needs a <bot.env> with TOKEN_CMD. Fix: pass the site config.\n' >&2; exit 1; }
+    [ -f "$file" ] || { printf 'agent-access: %s not found. Fix: copy bots/_template.env and fill it in.\n' "$file" >&2; exit 1; }
+    load_env "$file"
+    if [ -z "${TOKEN_CMD:-}" ]; then
+      printf 'agent-access: TOKEN_CMD is not set. Fix: point TOKEN_CMD at your secret manager (it prints the bot token to stdout).\n' >&2
+      exit 1
+    fi
+    # The token is used once and never printed or stored.
+    SLACK_BOT_TOKEN="$(sh -c "$TOKEN_CMD")"
+    export SLACK_BOT_TOKEN
+    MODE=live AGENT_ACCESS_ROOT="$ROOT" node --input-type=module -e "$DRIVER"
+    return
+  fi
+
+  if [ -n "$file" ] && [ -f "$file" ]; then load_env "$file"; fi
+  MODE=offline AGENT_ACCESS_ROOT="$ROOT" node --input-type=module -e "$DRIVER"
+}
+
+# The smoke driver. Offline: the kit's fake server stands in for Slack and the
+# core is driven through both grant kinds. Live: one card, posted and stamped
+# denied with "smoke test, no action needed" (owner-run: it writes to Slack).
+DRIVER="$(cat <<'EOF'
+const root = process.env.AGENT_ACCESS_ROOT;
+const { pathToFileURL } = await import("node:url");
+const u = (p) => pathToFileURL(`${root}/${p}`).href;
+const coreMod = await import(u("lib/approvals.js"));
+const { makeSlackApi } = await import(u("vendor/slack-bot-kit/lib/api.js"));
+
+const fail = (msg) => {
+  console.error(`smoke: ${msg}`);
+  process.exit(1);
+};
+const ok = (step) => console.log(`ok ${step}`);
+
+// The op-write ruleset from docs/approvals.md (the worked example).
+const OP_RULES = {
+  kind: "op-write",
+  actions: ["create", "update"],
+  categories: ["ApiCredentials", "Login", "Password", "SecureNote", "Database", "Server"],
+  fieldTypes: ["Concealed", "Text", "Url", "Email", "Phone", "MonthYear", "Date"],
+  labelPattern: /^[A-Za-z0-9 _.-]{1,40}$/,
+  maxTitle: 100,
+  maxFields: 20,
+};
+
+const DECL = {
+  action: "create",
+  vault: "vvvvvvvvvvvvvvvvvvvvvvvvvv",
+  category: "Login",
+  title: "smoke item",
+  fields: [
+    { label: "username", type: "Text" },
+    { label: "password", type: "Concealed" },
+  ],
+};
+
+if (process.env.MODE === "live") {
+  const { requestCard, decisionBlocks, sha256Full, DEFAULTS } = coreMod;
+  const { cfgFromEnv } = await import(u("worker/approval-store.js"));
+  const cfg = { ...DEFAULTS, ...cfgFromEnv(process.env) };
+  const slack = makeSlackApi({ token: process.env.SLACK_BOT_TOKEN });
+  const now = Date.now();
+  const rec = {
+    key: `smoke:${(await sha256Full(`smoke:${now}`)).slice(0, 16)}`,
+    requester: "agent session",
+    subject: "smoke",
+    command: "smoke",
+    reason: "smoke test",
+    session: "smoke",
+    ip: "127.0.0.1",
+    at: now,
+  };
+  const card = requestCard(cfg, rec);
+  const msg = await slack("chat.postMessage", card);
+  if (!msg.ok) fail(`could not post the card: ${msg.error}`);
+  const blocks = decisionBlocks(card.blocks, {
+    headerText: `🔒 ${cfg.actionNoun || cfg.brand} denied`,
+    line: "smoke test, no action needed",
+  });
+  const upd = await slack("chat.update", {
+    channel: msg.channel,
+    ts: msg.ts,
+    text: "smoke test, no action needed",
+    blocks,
+  });
+  if (!upd.ok) fail(`could not stamp the card: ${upd.error}`);
+  console.log(`message ts: ${msg.ts}`);
+  console.log("smoke: all steps ok (live: one card posted and stamped, no action needed)");
+} else {
+  const { ApprovalCore, declarationHash, randomId, sha256Full } = coreMod;
+  const { startFakeSlack } = await import(u("vendor/slack-bot-kit/testkit/fake-slack-server.mjs"));
+  const { memStorage } = await import(u("vendor/slack-bot-kit/testkit/mock-storage.mjs"));
+  const fake = await startFakeSlack();
+  try {
+    const slack = makeSlackApi({ token: "smoke-token", base: fake.apiBase });
+    const cfg = {
+      channel: "C000000000",
+      approvers: ["U00000000000"],
+      subjectLabel: "Target",
+      actionNoun: "smoke",
+      actionPrefix: "agent_access_",
+      grantMinutes: 30,
+      rules: OP_RULES,
+    };
+    const core = new ApprovalCore({ storage: memStorage(), slack, cfg });
+    const req = {
+      subject: "demo",
+      command: "echo hi",
+      reason: "smoke test",
+      requester: "agent session",
+      session: "smoke",
+      ip: "127.0.0.1",
+    };
+
+    const key = `demo:${(await sha256Full("echo hi")).slice(0, 16)}`;
+    const asked = await core.windowed({ key, ...req });
+    if (asked.requested !== true) fail(`windowed request did not post a card: ${JSON.stringify(asked)}`);
+    ok("windowed request posts a card");
+
+    const dec = await core.decide({ key, approve: true, user: "U00000000000" });
+    if (!(dec.until > Date.now())) fail(`decide did not open a window: ${JSON.stringify(dec)}`);
+    ok("decide approve opens the window");
+
+    const live = await core.windowed({ key, ...req });
+    if (live.granted !== true) fail(`a live grant was not granted: ${JSON.stringify(live)}`);
+    ok("a live grant is granted");
+
+    const conn = await core.openConn({
+      conn: randomId(),
+      target: "demo",
+      command: "echo hi",
+      ip: "127.0.0.1",
+      approved: true,
+      key,
+    });
+    await core.attach(conn.conn, { phase: "start", command: "echo hi", host: "host-a" });
+    await core.attach(conn.conn, { phase: "end", command: "echo hi", exit: 3, secs: 1, host: "host-a" });
+    const threaded = fake.calls.filter((c) => c.method === "chat.postMessage" && c.payload.thread_ts);
+    const endLine = threaded.map((c) => c.payload.text).find((t) => /finished: exit 3 in 1s/.test(t));
+    if (!endLine) fail("the end receipt was not threaded under the request card");
+    ok("attach start/end threads the receipt (exit 3)");
+
+    const nonceHash = await sha256Full("smoke nonce");
+    const single = await core.single({
+      declaration: DECL,
+      nonceHash,
+      reason: "smoke test",
+      requester: "agent session",
+      session: "smoke",
+      ip: "127.0.0.1",
+    });
+    if (!single.id) fail(`single-use request was refused: ${JSON.stringify(single)}`);
+    await core.decide({ id: single.id, approve: true, user: "U00000000000" });
+    const dhash = await declarationHash(DECL);
+    const first = await core.redeem({ id: single.id, nonceHash, dhash });
+    if (first.ok !== true) fail(`redeem refused: ${JSON.stringify(first)}`);
+    ok("single-use grant redeems once");
+
+    const second = await core.redeem({ id: single.id, nonceHash, dhash });
+    if (second.ok !== false || second.why !== "request is used") {
+      fail(`second redeem was not refused with "request is used": ${JSON.stringify(second)}`);
+    }
+    ok("second redeem refused: request is used");
+
+    console.log("smoke: all steps ok (offline against the fake server)");
+  } finally {
+    await fake.stop();
+  }
+}
+EOF
+)"
+
+case "${1:-}" in
+  check)    shift; cmd_check "$@" ;;
+  manifest) shift; cmd_manifest "$@" ;;
+  smoke)    shift; cmd_smoke "$@" ;;
+  *) usage ;;
+esac

@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+/**
+ * slack-bot-up: stand a Slack bot up from a manifest, and manage its manifest
+ * afterwards. Nothing is ever written to disk: credentials are printed once
+ * and the operator stores them in their own secret manager.
+ *
+ *   slack-bot-up check <manifest.json|->   offline manifest lint (no token needed)
+ *   slack-bot-up up <manifest.json>        apps.manifest.create (credentials printed ONCE)
+ *   slack-bot-up update <app_id> <manifest.json>  apps.manifest.update
+ *   slack-bot-up export <app_id>           apps.manifest.export (to stdout)
+ *   slack-bot-up rotate-token              tooling.tokens.rotate with the refresh token
+ *
+ * env:
+ *   SLACK_CONFIG_TOKEN          app configuration token (12 h life; never stored, never echoed)
+ *   SLACK_CONFIG_REFRESH_TOKEN  for rotate-token
+ *   SLACK_API_BASE              default https://slack.com/api (tests point it at the fake server)
+ */
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const BASE = process.env.SLACK_API_BASE || "https://slack.com/api";
+
+const NO_TOKEN_MSG =
+  "slack-bot-up: SLACK_CONFIG_TOKEN is not set. " +
+  "Create one at https://api.slack.com/apps (Your App Configuration Tokens). " +
+  "It lives 12 hours; refresh with slack-bot-up rotate-token.";
+
+const USAGE = `usage:
+  slack-bot-up check <manifest.json|->
+  slack-bot-up up <manifest.json>
+  slack-bot-up update <app_id> <manifest.json>
+  slack-bot-up export <app_id>
+  slack-bot-up rotate-token`;
+
+function readManifest(file) {
+  const raw = file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error(`slack-bot-up: could not parse manifest JSON: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+function at(obj, path) {
+  let v = obj;
+  for (const key of path.split(".")) {
+    if (v === null || typeof v !== "object") return undefined;
+    v = v[key];
+  }
+  return v;
+}
+
+/** Offline structural lint. Returns [{ pointer, message }]. */
+function checkManifest(manifest) {
+  const findings = [];
+  const add = (pointer, message) => findings.push({ pointer, message });
+
+  if (at(manifest, "_metadata") === undefined) {
+    add("_metadata", "missing (the manifest format version object)");
+  }
+  if (at(manifest, "display_information.name") === undefined) {
+    add("display_information.name", "missing");
+  }
+  if (at(manifest, "features.bot_user.display_name") === undefined) {
+    add("features.bot_user.display_name", "missing");
+  }
+  if (at(manifest, "settings.interactivity.is_enabled") && at(manifest, "settings.interactivity.request_url") === undefined) {
+    add("settings.interactivity.request_url", "Interactivity requires a Request URL");
+  }
+  const scopes = at(manifest, "oauth_config.scopes.bot");
+  if (!Array.isArray(scopes) || scopes.length === 0 || scopes.some((s) => typeof s !== "string")) {
+    add("oauth_config.scopes.bot", "must be a non-empty array of strings");
+  }
+  return findings;
+}
+
+async function call(method, body) {
+  const token = process.env.SLACK_CONFIG_TOKEN;
+  if (!token) {
+    console.error(NO_TOKEN_MSG);
+    process.exit(1);
+  }
+  const res = await fetch(`${BASE}/${method}`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (data.ok) return data;
+  if (data.error === "invalid_manifest") {
+    for (const e of data.errors ?? []) {
+      console.error(`${e.pointer ?? "?"}: ${e.message ?? e}`);
+    }
+  } else {
+    console.error(`slack-bot-up: ${method} failed: ${data.error}`);
+  }
+  process.exit(1);
+}
+
+async function main() {
+  const [cmd, ...args] = process.argv.slice(2);
+
+  if (cmd === "check") {
+    const file = args[0];
+    if (!file) { console.error(USAGE); process.exit(2); }
+    const findings = checkManifest(readManifest(file));
+    if (findings.length === 0) {
+      console.log("ok manifest structure");
+      return;
+    }
+    for (const f of findings) console.log(`${f.pointer}: ${f.message}`);
+    process.exit(1);
+  }
+
+  if (cmd === "up") {
+    const file = args[0];
+    if (!file) { console.error(USAGE); process.exit(2); }
+    const manifest = readManifest(file);
+    const data = await call("apps.manifest.create", { manifest: JSON.stringify(manifest) });
+    const c = data.credentials ?? {};
+    console.log(`app_id: ${data.app_id}`);
+    console.log(`signing_secret: ${c.signing_secret}        (shown once: store it in your secret manager now)`);
+    console.log(`client_id: ${c.client_id}`);
+    console.log(`client_secret: ${c.client_secret}`);
+    console.log(`verification_token: ${c.verification_token}`);
+    console.log(`install: ${data.oauth_authorize_url}`);
+    console.log("nothing was written to disk");
+    return;
+  }
+
+  if (cmd === "update") {
+    const [appId, file] = args;
+    if (!appId || !file) { console.error(USAGE); process.exit(2); }
+    const manifest = readManifest(file);
+    await call("apps.manifest.update", { app_id: appId, manifest: JSON.stringify(manifest) });
+    console.log(`updated ${appId}`);
+    return;
+  }
+
+  if (cmd === "export") {
+    const [appId] = args;
+    if (!appId) { console.error(USAGE); process.exit(2); }
+    const data = await call("apps.manifest.export", { app_id: appId });
+    const manifest = typeof data.manifest === "string" ? data.manifest : JSON.stringify(data.manifest, null, 2);
+    console.log(manifest);
+    return;
+  }
+
+  if (cmd === "rotate-token") {
+    const refresh = process.env.SLACK_CONFIG_REFRESH_TOKEN;
+    if (!refresh) {
+      console.error("slack-bot-up: SLACK_CONFIG_REFRESH_TOKEN is not set. It was issued with your app configuration token; keep it in your secret manager.");
+      process.exit(1);
+    }
+    const data = await call("tooling.tokens.rotate", { refresh_token: refresh });
+    console.log(`token: ${data.token}`);
+    console.log(`refresh_token: ${data.refresh_token}        (shown once: store it in your secret manager now)`);
+    return;
+  }
+
+  console.error(USAGE);
+  process.exit(2);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main();
+}
