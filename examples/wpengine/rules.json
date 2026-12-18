@@ -1,0 +1,54 @@
+{
+  "_doc": "Declared-command rules for a WP Engine shaped setup (examples only: mydev/mystaging/mylive are placeholders). The client sends the command it says it will run as x-relay-command (ssh-remote sets it; scripts set SSH_RELAY_COMMAND). The Worker checks it here before opening the tunnel. Declared, not verified: the real command is encrypted inside SSH. Patterns are globs on the whitespace-normalised command: * matches anything. deny wins over allow. The ops/*.sh rows are placeholders: replace with your own ops scripts.",
+  "targets": {
+    "mydev": {
+      "require_declared": false,
+      "allow": [
+        "*"
+      ]
+    },
+    "mystaging": {
+      "require_declared": false,
+      "allow": [
+        "*"
+      ]
+    },
+    "mylive": {
+      "require_declared": true,
+      "allow": [
+        "wp core version*",
+        "wp option get *",
+        "wp option list*",
+        "wp plugin list*",
+        "wp plugin get *",
+        "wp theme list*",
+        "wp post list*",
+        "wp post get *",
+        "wp user list*",
+        "wp cron event list*",
+        "wp cache flush",
+        "wp transient delete *",
+        "wp db export - *",
+        "ops/*.sh * --dry-run*",
+        "tee sites/{name}/_wpeprivate/phone-home.sh"
+      ]
+    }
+  },
+  "deny": [
+    "*wp db drop*",
+    "*wp db reset*",
+    "*wp db import*",
+    "*wp db query*",
+    "*wp site empty*",
+    "*wp user delete*",
+    "*wp user create*",
+    "*wp user update*",
+    "*wp eval*",
+    "*wp shell*",
+    "*wp plugin install*",
+    "*wp plugin delete*",
+    "*wp config set*",
+    "*search-replace*",
+    "*rm -rf*"
+  ]
+}

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The repo's own offline suite
+        run: tests/run-tests.sh
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the shell sources
+        run: |
+          shellcheck bin/ssh-remote bin/ssh-agent-load bin/ssh-relay \
+            setup/install.sh target/phone-home.sh target/wpengine/phone-home.sh \
+            tests/run-tests.sh tests/ssh-remote.test.sh \
+            claude-plugin/ssh-agent-access/scripts/*.sh \
+            claude-plugin/ssh-agent-access/tests/guard.test.sh

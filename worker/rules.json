@@ -1,0 +1,9 @@
+{
+  "_doc": "Declared-command rules. The client sends the command it says it will run as x-relay-command (ssh-remote sets it; scripts set SSH_RELAY_COMMAND). The Worker checks it here before opening the tunnel. Declared, not verified: the real command is encrypted inside SSH. Patterns are globs on the whitespace-normalised command: * matches anything. deny wins over allow. See examples/wpengine/rules.json for a real policy shape.",
+  "targets": {
+    "dev":     { "require_declared": false, "allow": ["*"] },
+    "staging": { "require_declared": false, "allow": ["*"] },
+    "live":    { "require_declared": true,  "allow": ["uptime*", "df -h*", "date*"] }
+  },
+  "deny": ["*rm -rf*", "*shutdown*", "*reboot*"]
+}

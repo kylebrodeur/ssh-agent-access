@@ -1,0 +1,8 @@
+{
+  "name": "ssh-agent-access",
+  "version": "0.1.0",
+  "description": "SSH from cloud sessions through a relay Worker, with Slack approvals for live targets and receipts from the target side.",
+  "author": { "name": "kylebrodeur" },
+  "repository": "https://github.com/kylebrodeur/ssh-agent-access",
+  "keywords": ["ssh", "relay", "cloud", "approvals"]
+}

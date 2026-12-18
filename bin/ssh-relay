@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# ssh-relay <site.env path> <host>: the ssh ProxyCommand wrapper. Sources the
+# site env for its relay URL and token command, then execs the relay client.
+# The token is read per connection and never echoed or written anywhere.
+set -euo pipefail
+site="${1:?usage: ssh-relay <site.env path> <host>}"
+host="${2:?usage: ssh-relay <site.env path> <host>}"
+[ -f "$site" ] || { echo "ssh-relay: no such site env: $site" >&2; exit 2; }
+# shellcheck disable=SC1090
+. "$site"
+[ -n "${RELAY_URL:-}" ] || { echo "ssh-relay: RELAY_URL is not set in $site" >&2; exit 2; }
+export SSH_RELAY_URL="$RELAY_URL"
+SSH_RELAY_TOKEN="$(sh -c "${TOKEN_CMD:?TOKEN_CMD is not set in $site}")"
+export SSH_RELAY_TOKEN
+exec node "$(dirname "$0")/ssh-ws-relay.mjs" "$host"

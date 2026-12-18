@@ -1,0 +1,53 @@
+{
+  "$comment": "Wrangler configuration template. Copy, fill in and deploy with wrangler deploy --config <filled copy>. No real ids live in this repo.",
+  "name": "ssh-relay",
+  "main": "worker/relay.js",
+  "compatibility_date": "2026-07-31",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "*ops.example.com/ssh/*", "zone_name": "example.com" }],
+  "vars": {
+    // Host template for the relay's targets, server-side only. The request
+    // never names a host or a port. {name} is the target from the URL path.
+    "TARGET_TEMPLATE": "{name}.ssh.example.net",
+    "TARGET_PORT": "22",
+    // Targets the relay may reach without approval.
+    "ALLOWED_TARGETS": "dev,staging",
+    // Targets reachable only inside a Slack-approved window.
+    "APPROVAL_TARGETS": "live",
+    // The session host's published outbound IPv4 ranges
+    // (https://platform.claude.com/docs/en/api/ip-addresses), which cloud
+    // sessions egress from. Empty = any source. This is a filter, not auth:
+    // the ranges are shared by every customer of that host.
+    "ALLOWED_SOURCE_CIDRS": "160.79.104.0/21,153.61.208.0/20",
+    // Slack user ids allowed to press Approve/Deny.
+    "APPROVERS": "U00000000000",
+    // Where the request card is posted: a DM channel id (conversations.open),
+    // never a user id (a user id routes posts through the app's bot: no
+    // custom name/icon, threads lost).
+    "APPROVAL_CHANNEL": "D00000000000",
+    // Approval window in minutes from the Approve tap.
+    "GRANT_MINUTES": "30",
+    // Times on the card and its stamps.
+    "APPROVAL_TIMEZONE": "UTC",
+    "APPROVAL_TIMEZONE_LABEL": "UTC",
+    // Slack action_id prefix this bot owns (the shared-URL router key; see
+    // examples/slack-shared-app-router.js).
+    "ACTION_PREFIX": "ssh_relay_",
+    "BRAND": "Agent Access",
+    "FOOTER": "approval covers this request only",
+    "SUBJECT_LABEL": "Target"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "APPROVALS", "class_name": "ApprovalStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ApprovalStore"] }]
+  // Secrets (wrangler secret put <name>):
+  //   RELAY_TOKEN          required: callers send it as x-relay-token.
+  //                        Without it set the relay answers 503 (fail closed).
+  //                        Deleting it is the kill switch.
+  //   SLACK_BOT_TOKEN      posts request cards and stamps decisions.
+  //   SLACK_SIGNING_SECRET verifies Slack's interactivity posts.
+  // Nothing else. SSH itself is still authenticated by the target's own key
+  // checks; the relay only ever reaches the hosts TARGET_TEMPLATE builds.
+}

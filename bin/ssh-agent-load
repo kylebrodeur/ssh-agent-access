@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# ssh-agent-load <site>: the ssh Match exec helper. Runs before each
+# connection; starts a session-local ssh-agent on a fixed socket if none is
+# running and, when the key is not loaded, reads it from the site's KEY_CMD
+# and pipes it straight into ssh-add with a limited lifetime. The key never
+# touches disk. Always exits 0: a failed load surfaces as an ssh auth failure
+# with BatchMode yes, and the loader must not block Match exec.
+set -euo pipefail
+
+resolve_site() {
+  local arg="$1" d f
+  case "$arg" in
+    */* | *.env)
+      [ -f "$arg" ] && { printf '%s\n' "$arg"; return 0; }
+      return 1
+      ;;
+  esac
+  local dirs
+  dirs="${SSH_AGENT_SITES_EXTRA:-}:$(cd "$(dirname "$0")/.." && pwd)/targets"
+  local IFS=:
+  for d in $dirs; do
+    [ -n "$d" ] || continue
+    d="${d/#\~/$HOME}"
+    for f in "$d"/*.env; do
+      [ -f "$f" ] || continue
+      if [ "$(basename "$f" .env)" = "$arg" ] || grep -q "^SITE_NAME=\"$arg\"" "$f" 2>/dev/null; then
+        printf '%s\n' "$f"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+rc=0
+site_file="$(resolve_site "${1:-}" || true)"
+if [ -n "$site_file" ]; then
+  # shellcheck disable=SC1090
+  . "$site_file"
+fi
+sock="${HOME}/.ssh/ssh-agent-access.sock"
+export SSH_AUTH_SOCK="$sock"
+rc=0
+ssh-add -l >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 2 ]; then
+  rm -f "$sock"
+  ssh-agent -a "$sock" >/dev/null
+  rc=1
+fi
+if [ "$rc" -eq 1 ] && [ -n "${KEY_CMD:-}${KEY_CMD_FALLBACK:-}" ]; then
+  if [ "${SSH_KEY_SOURCE:-primary}" = "fallback" ] && [ -n "${KEY_CMD_FALLBACK:-}" ]; then
+    { sh -c "$KEY_CMD_FALLBACK"; echo; } | ssh-add -q -t "${KEY_LIFETIME:-3600}" - >/dev/null 2>&1 || true
+  elif [ -n "${KEY_CMD:-}" ]; then
+    { sh -c "$KEY_CMD"; echo; } | ssh-add -q -t "${KEY_LIFETIME:-3600}" - >/dev/null 2>&1 || true
+  fi
+fi
+exit 0

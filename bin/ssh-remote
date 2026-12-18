@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# ssh-remote: run one declared command on a target through the relay, with a
+# receipt from the target side.
+#
+#   ssh-remote --list
+#   ssh-remote <site> --check
+#   ssh-remote <site> --install-helper <target>
+#   ssh-remote <site> <target> -- <command...>
+#
+# env: SSH_AGENT_SITES_EXTRA  colon-separated dirs of <name>.env files
+#      SSH_REMOTE_HELPER=0    run without the helper
+#      SSH_RELAY_REQUESTER / SSH_RELAY_REASON   pass through to the relay
+set -euo pipefail
+
+usage() {
+  echo "usage: ssh-remote --list | <site> --check | <site> --install-helper <target> | <site> <target> -- <command...>" >&2
+  exit 2
+}
+
+site_dirs() {
+  printf '%s\n' "${SSH_AGENT_SITES_EXTRA:-}" | tr ':' '\n'
+  printf '%s\n' "$(cd "$(dirname "$0")/.." && pwd)/targets"
+}
+
+resolve_site() {
+  local arg="$1" d f
+  case "$arg" in
+    */* | *.env)
+      [ -f "$arg" ] && { printf '%s\n' "$arg"; return 0; }
+      return 1
+      ;;
+  esac
+  while read -r d; do
+    [ -n "$d" ] || continue
+    d="${d/#\~/$HOME}"
+    for f in "$d"/*.env; do
+      [ -f "$f" ] || continue
+      if [ "$(basename "$f" .env)" = "$arg" ] || grep -q "^SITE_NAME=\"$arg\"" "$f" 2>/dev/null; then
+        printf '%s\n' "$f"
+        return 0
+      fi
+    done
+  done < <(site_dirs)
+  return 1
+}
+
+helper_src() {
+  local kind="$1" here
+  here="$(cd "$(dirname "$0")/.." && pwd)"
+  case "$kind" in
+    generic) printf '%s\n' "$here/target/phone-home.sh" ;;
+    wpengine) printf '%s\n' "$here/target/wpengine/phone-home.sh" ;;
+    *) return 1 ;;
+  esac
+}
+
+fail_check() { # <check> <fix>
+  echo "check failed: $1" >&2
+  echo "fix: $2" >&2
+  exit 1
+}
+
+case "${1:-}" in
+  --list)
+    while read -r d; do
+      [ -n "$d" ] || continue
+      d="${d/#\~/$HOME}"
+      for f in "$d"/*.env; do
+        [ -f "$f" ] || continue
+        name="$(basename "$f" .env)"
+        label=""
+        # Read only the display keys; never source (that could run TOKEN_CMD).
+        site_name="$(sed -n 's/^SITE_NAME="\(.*\)"/\1/p' "$f" | head -1)"
+        label="$(sed -n 's/^SITE_LABEL="\(.*\)"/\1/p' "$f" | head -1)"
+        [ -n "$site_name" ] && name="$site_name"
+        printf '%s\t%s\t%s\n' "$name" "$label" "$f"
+      done
+    done < <(site_dirs)
+    exit 0
+    ;;
+  "") usage ;;
+esac
+
+site="${1:?usage: ssh-remote <site> <target> -- <command...>}"
+shift
+site_file="$(resolve_site "$site" || true)"
+if [ "${1:-}" = "--check" ]; then
+  [ -n "$site_file" ] || { echo "ssh-remote: no such site: $site" >&2; exit 2; }
+  # shellcheck disable=SC1090
+  . "$site_file"
+  echo "site: ${SITE_NAME:-$(basename "$site_file" .env)}${SITE_LABEL:+ ($SITE_LABEL)}"
+  echo "relay url: ${RELAY_URL:-}"
+  echo "host: ${USER_TEMPLATE:-{name}}@${TARGET_TEMPLATE:-} (port ${TARGET_PORT:-22})"
+  echo "helper: ${HELPER:-generic}${HELPER_PATH:+ at $HELPER_PATH}"
+  case "${RELAY_URL:-}" in
+    https://*) ;;
+    *) fail_check "RELAY_URL is an https URL" "set RELAY_URL to the relay base with a trailing slash, e.g. https://ops.example.com/ssh/" ;;
+  esac
+  case "${TARGET_TEMPLATE:-}" in
+    *"{name}"*) ;;
+    *) fail_check "TARGET_TEMPLATE contains {name}" "set TARGET_TEMPLATE to the host template with a {name} placeholder" ;;
+  esac
+  [ -n "${TOKEN_CMD:-}" ] || fail_check "TOKEN_CMD is set" "set TOKEN_CMD to a command that prints the relay token"
+  [ -n "${KEY_CMD:-}${KEY_CMD_FALLBACK:-}" ] || fail_check "KEY_CMD is set" "set KEY_CMD to a command that prints the private key (it is piped to ssh-add, never on disk)"
+  case "${HELPER:-generic}" in
+    generic | wpengine | none) ;;
+    *) fail_check "HELPER is generic, wpengine or none" "set HELPER to generic, wpengine or none" ;;
+  esac
+  if [ "${HELPER:-generic}" != "none" ]; then
+    [ -n "${HELPER_PATH:-}" ] || fail_check "HELPER_PATH is set" "set HELPER_PATH to the helper path on the target, {name} substituted"
+  fi
+  for bin in node ssh curl; do
+    command -v "$bin" >/dev/null 2>&1 || fail_check "$bin is on PATH" "install $bin and retry"
+  done
+  [ -z "${PRE_REQUEST:-}" ] || [ -f "$PRE_REQUEST" ] || fail_check "PRE_REQUEST exists" "set PRE_REQUEST to an existing hook script or leave it empty"
+  [ -z "${POST_DECIDE:-}" ] || [ -f "$POST_DECIDE" ] || fail_check "POST_DECIDE exists" "set POST_DECIDE to an existing hook script or leave it empty"
+  echo "summary: all checks passed"
+  exit 0
+fi
+
+[ -n "$site_file" ] || { echo "ssh-remote: no such site: $site" >&2; exit 2; }
+set -a
+# shellcheck disable=SC1090
+. "$site_file"
+set +a
+
+if [ "${1:-}" = "--install-helper" ]; then
+  target="${2:?usage: ssh-remote <site> --install-helper <target>}"
+  [[ $target =~ ^[a-z0-9]+$ ]] || { echo "ssh-remote: bad target" >&2; exit 2; }
+  case "${HELPER:-generic}" in
+    generic | wpengine) ;;
+    *) echo "ssh-remote: helper is ${HELPER:-none}; nothing to install" >&2; exit 2 ;;
+  esac
+  src="$(helper_src "$HELPER")" || { echo "ssh-remote: bad helper kind $HELPER" >&2; exit 2; }
+  [ -f "$src" ] || src="${HOME}/.local/share/ssh-agent-access/phone-home-${HELPER}.sh"
+  [ -f "$src" ] || { echo "ssh-remote: helper source missing: $src" >&2; exit 2; }
+  dest="${HELPER_PATH//\{name\}/$target}"
+  user_tpl="${USER_TEMPLATE:-{name}}"
+  host="${user_tpl//\{name\}/$target}@${TARGET_TEMPLATE//\{name\}/$target}"
+  export SSH_RELAY_COMMAND="tee ${dest}"
+  # shellcheck disable=SC2029 # client-side expansion is the point: the remote runs tee
+  ssh "$host" "tee ${dest}" <"$src" >/dev/null
+  echo "ssh-remote: helper installed at ${dest} on ${target}" >&2
+  exit 0
+fi
+
+target="${1:?usage: ssh-remote <site> <target> -- <command...>}"
+shift
+[ "${1:-}" = "--" ] && shift
+[ $# -gt 0 ] || { echo "ssh-remote: no command" >&2; exit 2; }
+[[ $target =~ ^[a-z0-9]+$ ]] || { echo "ssh-remote: bad target" >&2; exit 2; }
+cmd="$*"
+user_tpl="${USER_TEMPLATE:-{name}}"
+host="${user_tpl//\{name\}/$target}@${TARGET_TEMPLATE//\{name\}/$target}"
+conn="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+export SSH_RELAY_COMMAND="$cmd" SSH_RELAY_CONN="$conn"
+export REQUESTER="${SSH_RELAY_REQUESTER:-agent session}" REASON="${SSH_RELAY_REASON:-}" SUBJECT="$target" COMMAND="$cmd"
+# shellcheck disable=SC2089 # the JSON text is meant literally (a hook payload)
+DECLARATION_JSON="{\"target\":\"$target\",\"command\":\"$(printf '%s' "$cmd" | sed 's/"/\\"/g')\"}"
+# shellcheck disable=SC2090
+export DECLARATION_JSON
+if [ -n "${PRE_REQUEST:-}" ]; then
+  # Sourced in a subshell (site vars are exported above), so a hook that ends
+  # in `exit 1` refuses the request instead of killing this process early.
+  # shellcheck disable=SC1090
+  if ! ( . "$PRE_REQUEST" ); then
+    echo "ssh-remote: request refused by the site's PRE_REQUEST hook" >&2
+    exit 1
+  fi
+fi
+
+helper_remote=""
+if [ "${SSH_REMOTE_HELPER:-1}" != 0 ] && [ -n "${HELPER_PATH:-}" ] && [ "${HELPER:-none}" != "none" ]; then
+  helper_remote="${HELPER_PATH//\{name\}/$target}"
+fi
+
+rc=0
+run() {
+  rc=0
+  if [ -n "$helper_remote" ]; then
+    # shellcheck disable=SC2029 # client-side expansion is the point: env for the helper
+    ssh "$host" "SSH_RELAY_CONN=${conn} SSH_RELAY_TARGET=${target} SSH_RELAY_CHECKIN_URL=${RELAY_URL}_checkin sh ${helper_remote} ${cmd}" || rc=$?
+  else
+    # shellcheck disable=SC2029
+    ssh "$host" "$cmd" || rc=$?
+  fi
+}
+run
+[ $rc -eq 255 ] && exit $rc # ssh/relay refused: nothing ran, no receipt to read
+receipt() { curl -s -m 10 -H "x-relay-token: $(sh -c "${TOKEN_CMD:?TOKEN_CMD is not set}")" "${RELAY_URL}_checkin/$1"; }
+r="$(receipt "$conn")"
+# Exit 127 with no check-in at all = the helper file is missing (e.g. its
+# folder was replaced). Reinstall it and run the command once more.
+if [ $rc -eq 127 ] && [ -n "$helper_remote" ] && [[ $r != *'"phase"'* ]]; then
+  echo "ssh-remote: helper missing on ${target}; reinstalling and retrying" >&2
+  "$0" "$site" --install-helper "$target"
+  run
+  [ $rc -eq 255 ] && exit $rc
+  r="$(receipt "$conn")"
+fi
+# The formatter is node, not shell: its single quotes are JS on purpose.
+# shellcheck disable=SC2016
+printf '%s' "$r" | node -e '
+let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+  let r; try { r = JSON.parse(s); } catch { console.error("ssh-remote: no receipt from the target"); return; }
+  const ev = r.events || [];
+  const start = ev.find((e) => e.phase === "start"), end = ev.find((e) => e.phase === "end");
+  const ok = ev.length > 0 && ev.every((e) => e.matched);
+  console.error(`${r.target} receipt: ${start ? "start" : "no start"}, ${end ? `end exit ${end.exit} in ${end.secs}s` : "no end"} on ${(start || end || {}).host || "?"}${ok ? ", matches declared command" : ", MISMATCH or missing"}`);
+});' || true
+if [ -n "${POST_DECIDE:-}" ]; then
+  # The decision was made remotely (Slack); this process only knows it was
+  # approved to run, its own exit and whether the receipt matched. BY and
+  # UNTIL belong to the decision maker and stay unset here.
+  export DECISION="approved" BY="" UNTIL=""
+  EXIT="$rc"
+  MATCHED="$(printf '%s' "$r" | grep -c '"matched":true' || true)"
+  export EXIT MATCHED
+  # shellcheck disable=SC1090
+  ( . "$POST_DECIDE" ) || echo "ssh-remote: POST_DECIDE hook failed (the decision stands)" >&2
+fi
+exit $rc
